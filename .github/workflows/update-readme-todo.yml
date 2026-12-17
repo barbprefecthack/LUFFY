@@ -1,0 +1,102 @@
+name: update-readme-todo
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update-todo:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: dev
+          fetch-depth: 0
+
+      - name: Reconcile changed Python TODOs with README
+        shell: bash
+        run: |
+          python - <<'PY'
+          import re
+          import subprocess
+          from pathlib import Path
+
+          root = Path.cwd()
+          base_sha = "266cbc22215201a93c02e37200fe32be98a9e931"
+
+          current_todos = {}
+          for py_path in root.rglob("*.py"):
+              if ".git" in py_path.parts:
+                  continue
+              todos = {}
+              for lineno, raw_line in enumerate(py_path.read_text(errors="replace").splitlines(), 1):
+                  comment_start = raw_line.find("#")
+                  if comment_start < 0:
+                      continue
+                  comment = raw_line[comment_start + 1:]
+                  todo_at = comment.find("TODO")
+                  if todo_at < 0:
+                      continue
+                  text = re.sub(r"^[\s:]+", "", comment[todo_at + 4:], count=1).rstrip()
+                  if text:
+                      todos[text] = lineno
+              if todos:
+                  current_todos[py_path.relative_to(root).as_posix()] = todos
+
+          changed_paths = set(
+              subprocess.check_output(
+                  ["git", "diff", "--name-only", base_sha, "HEAD", "--", "*.py"],
+                  text=True,
+              ).splitlines()
+          )
+          changed_paths = {p for p in changed_paths if p.endswith(".py")}
+
+          readme_path = root / "README.md"
+          lines = readme_path.read_text().splitlines()
+          heading = "### 📝 Complete TODO List"
+          start = next(i for i, line in enumerate(lines) if line.strip() == heading)
+          end = next(i for i in range(start + 1, len(lines)) if lines[i].startswith("## "))
+
+          entry_pattern = re.compile(r"^- \[ \] \*\*([^*]+):(\d+)\*\* - (.*)$")
+          entries_by_path = {}
+          for line in lines[start + 1:end]:
+              match = entry_pattern.match(line)
+              if match:
+                  entries_by_path.setdefault(match.group(1), []).append(
+                      [int(match.group(2)), match.group(3)]
+                  )
+
+          for path in changed_paths:
+              code_todos = current_todos.get(path, {})
+              existing = entries_by_path.get(path, [])
+              existing_texts = set()
+              reconciled = []
+              for _, text in existing:
+                  existing_texts.add(text)
+                  if text in code_todos:
+                      reconciled.append([code_todos[text], text])
+              for text, lineno in code_todos.items():
+                  if text not in existing_texts:
+                      reconciled.append([lineno, text])
+              reconciled.sort(key=lambda item: item[0])
+              entries_by_path[path] = reconciled
+
+          all_entries = []
+          for path in sorted(entries_by_path):
+              for lineno, text in sorted(entries_by_path[path], key=lambda item: item[0]):
+                  all_entries.append(f"- [ ] **{path}:{lineno}** - {text}")
+
+          updated_lines = lines[:start + 1] + [""] + all_entries + [""] + lines[end:]
+          readme_path.write_text("\n".join(updated_lines) + "\n")
+          print("Changed Python paths:", sorted(changed_paths))
+          print("Total README TODO entries:", len(all_entries))
+          PY
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git rm .github/workflows/update-readme-todo.yml
+          git add README.md
+          git commit --amend -m "docs: update complete TODO list"
+          git push --force-with-lease origin dev
